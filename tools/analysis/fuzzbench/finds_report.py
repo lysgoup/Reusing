@@ -72,10 +72,13 @@ TARGETS = {
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument('workdir')
-    p.add_argument('out_md')
-    p.add_argument('scratch')
-    p.add_argument('workers', type=int)
+    p.add_argument('workdir', nargs='?')
+    p.add_argument('out_md', nargs='?')
+    p.add_argument('scratch', nargs='?')
+    p.add_argument('workers', type=int, nargs='?')
+    p.add_argument('--resummarize', metavar='MD',
+                   help='rebuild only the per-pair branch-summary sections '
+                        'of an existing report, in place (no replays)')
     p.add_argument('--fuzzers', default='')
     p.add_argument('--benchmarks', default='')
     p.add_argument('--trials', default='')
@@ -377,11 +380,86 @@ def trial_job_inner(job):
     return (fuzzer, bench, trial, ''.join(md))
 
 
+# --- the per-pair branch summary, built from the report text itself ---------
+# (so it can also be grafted onto an already-written report: --resummarize)
+
+SUMMARY_MARK = '— trial 종합'
+
+
+def parse_trial_sections(md_text):
+    """-> {(bench, fuzzer): {branch: {trial: find_name}}}, benches in file
+    order. A branch is the '  - `loc` @ `func`' line under a find."""
+    agg = {}
+    bench = fuzzer = trial = find = None
+    for line in md_text.splitlines():
+        if line.startswith('## ') and ' / trial-' in line:
+            head = line[3:].split(' / ')
+            bench, fuzzer, trial = head[0], head[1], head[2].strip()
+            find = None
+        elif line.startswith('## ') or line.startswith('# '):
+            find = None if SUMMARY_MARK in line else find
+            if SUMMARY_MARK not in line:
+                trial = None
+        elif line.startswith('### find ') and trial:
+            find = line.split('`')[1] if '`' in line else '?'
+        elif line.startswith('  - `') and ' @ `' in line and trial and find:
+            loc = line.split('`')[1]
+            func = line.split(' @ `')[1].rstrip('`')
+            branch = f'{loc} @ {func}'
+            agg.setdefault((bench, fuzzer), {}) \
+               .setdefault(branch, {}).setdefault(trial, find)
+    return agg
+
+
+def summary_section(bench, fuzzer, branches):
+    out = [f'\n## {bench} / {fuzzer} {SUMMARY_MARK}: 모든 trial이 새로 연 '
+           f'branch {len(branches)}개\n\n'
+           '각 branch 아래에, trial별로 그 branch를 처음 연 입력.\n']
+    for branch in sorted(branches):
+        out.append(f'- `{branch}`\n')
+        for trial in sorted(branches[branch],
+                            key=lambda t: int(t.split('-')[1])):
+            out.append(f'  - {trial}: `{branches[branch][trial]}`\n')
+    return ''.join(out)
+
+
+def insert_summaries(md_text):
+    """Returns md_text with one summary section per (bench, fuzzer) inserted
+    right under each benchmark heading; existing summary sections dropped."""
+    agg = parse_trial_sections(md_text)
+    out = []
+    skipping = False
+    cur_bench = None
+    for line in md_text.splitlines(keepends=True):
+        if line.startswith('## ') and SUMMARY_MARK in line:
+            skipping = True
+            continue
+        if skipping and (line.startswith('## ') or line.startswith('# ')
+                         or line.startswith('---')):
+            skipping = False
+        if skipping:
+            continue
+        out.append(line)
+        if line.startswith('# ') and not line.startswith('# Coverage'):
+            cur_bench = line[2:].strip()
+            for (bench, fuzzer) in sorted(agg):
+                if bench == cur_bench:
+                    out.append(summary_section(bench, fuzzer,
+                                               agg[(bench, fuzzer)]))
+    return ''.join(out)
+
+
 # --- main -------------------------------------------------------------------
 
 
 def main():
     args = parse_args()
+    if args.resummarize:
+        text = open(args.resummarize).read()
+        with open(args.resummarize, 'w') as f:
+            f.write(insert_summaries(text))
+        print(f'resummarized {args.resummarize}', flush=True)
+        return
     exp = args.workdir.rstrip('/')
     want_f = set(filter(None, args.fuzzers.split(',')))
     want_b = set(filter(None, args.benchmarks.split(',')))
@@ -439,7 +517,9 @@ def main():
             print(f'{i}/{len(jobs)} {r[1]} {r[0]} trial-{r[2]}', flush=True)
 
     results.sort(key=lambda r: (r[1], r[0], int(r[2])))
-    with open(args.out_md, 'w') as f:
+    import io
+    f = io.StringIO()
+    if True:
         f.write(f'# Coverage-increasing finds: {os.path.basename(exp)}\n\n'
                 '각 trial의 seed가 아닌 corpus 입력(find) 전부를 발견 순서대로 '
                 '나열한다. seed 여부는 seed corpus와의 내용 해시 대조로 '
@@ -455,6 +535,8 @@ def main():
                 f.write(f'\n---\n\n# {bench}\n')
                 bench_now = bench
             f.write(text)
+    with open(args.out_md, 'w') as out:
+        out.write(insert_summaries(f.getvalue()))
     print(f'wrote {args.out_md}', flush=True)
 
 
