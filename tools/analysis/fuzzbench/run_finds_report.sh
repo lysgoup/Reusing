@@ -29,8 +29,12 @@ if [ "$SCAN_DIR" != "-" ]; then
   MOUNTS=(-v "$SCAN_DIR":"$SCAN_DIR":ro)
 fi
 
+# the report lands owned by the invoking user, not the container's root
 docker run --rm --name finds_report_$(basename $WORKDIR) --cpuset-cpus=$CPUSET \
-  -v "$WORKDIR":"$WORKDIR" "${MOUNTS[@]}" -v "$TOOLS":/tools:ro --entrypoint python3 \
-  gcr.io/fuzzbench/dispatcher-image \
-  /tools/finds_report.py "$WORKDIR" "$WORKDIR/finds_report" \
-  /tmp/finds-report-scratch "$WORKERS" "${SCAN_OPTS[@]}" "$@"
+  -v "$WORKDIR":"$WORKDIR" "${MOUNTS[@]}" -v "$TOOLS":/tools:ro --entrypoint bash \
+  gcr.io/fuzzbench/dispatcher-image -c "
+    python3 /tools/finds_report.py '$WORKDIR' '$WORKDIR/finds_report' \
+      /tmp/finds-report-scratch $WORKERS $(printf '%q ' "${SCAN_OPTS[@]}" "$@")
+    rc=\$?
+    chown -R $(id -u):$(id -g) '$WORKDIR/finds_report' 2>/dev/null
+    exit \$rc"
