@@ -73,7 +73,9 @@ TARGETS = {
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument('workdir', nargs='?')
-    p.add_argument('out_md', nargs='?')
+    p.add_argument('out_dir', nargs='?',
+                   help='report folder: one <benchmark>.md per benchmark, '
+                        'written as soon as that benchmark finishes')
     p.add_argument('scratch', nargs='?')
     p.add_argument('workers', type=int, nargs='?')
     p.add_argument('--resummarize', metavar='MD',
@@ -116,6 +118,11 @@ def read_trial_corpus(trial_dir, tmp):
     with tarfile.open(archive) as tar:
         for m in tar:
             if not m.isfile() or '/queue/' not in m.name:
+                continue
+            # direct children only: queue/signal/dryrun_finish and other
+            # subdirectories are machinery, not testcases
+            rest = m.name.split('/queue/', 1)[1]
+            if '/' in rest or m.size == 0:
                 continue
             base = os.path.basename(m.name)
             if base.startswith('.') and base.endswith('.metadata'):
@@ -509,35 +516,44 @@ def main():
                          seed_hash_sets[bench], provenance[bench],
                          args.scratch))
 
-    print(f'{len(jobs)} trial(s)', flush=True)
-    results = []
+    os.makedirs(args.out_dir, exist_ok=True)
+    expected = {}
+    for j in jobs:
+        expected[j[1]] = expected.get(j[1], 0) + 1
+    print(f'{len(jobs)} trial(s) over {len(expected)} benchmark(s)',
+          flush=True)
+
+    def write_bench(bench, rows):
+        """One <benchmark>.md, its summaries included, as soon as the
+        benchmark's last trial lands."""
+        rows.sort(key=lambda r: (r[0], int(r[2])))
+        text = (f'Coverage-increasing finds: {os.path.basename(exp)}. '
+                '각 trial의 seed가 아닌 corpus 입력(find) 전부를 발견 '
+                '순서대로 나열한다. seed 여부는 seed corpus와의 내용 해시 '
+                '대조로 arm 무관하게 판별한다. 각 find에는 llvm-cov 기준으로 '
+                '그 입력이 처음 연 branch outcome들과 Origin 기록(parent, '
+                'stage, reusing write 상세; upstream 빌드 arm은 기록 없음)이 '
+                '붙는다. 새 branch를 연 find는 제목에 ★와 개수가 표시된다 — '
+                'fuzzer의 edge 지표(hitcount 버킷 포함)나 storfuzz의 data '
+                'feedback으로만 채택된 find는 branch 0으로 남는 것이 '
+                '정상이다.\n'
+                f'\n# {bench}\n')
+        text += ''.join(r[3] for r in rows)
+        path = os.path.join(args.out_dir, f'{bench}.md')
+        with open(path + '.tmp', 'w') as f:
+            f.write(insert_summaries(text))
+        os.rename(path + '.tmp', path)
+        print(f'[written] {path}', flush=True)
+
+    by_bench = {}
     with multiprocessing.Pool(args.workers) as pool:
         for i, r in enumerate(pool.imap_unordered(trial_job, jobs), 1):
-            results.append(r)
             print(f'{i}/{len(jobs)} {r[1]} {r[0]} trial-{r[2]}', flush=True)
-
-    results.sort(key=lambda r: (r[1], r[0], int(r[2])))
-    import io
-    f = io.StringIO()
-    if True:
-        f.write(f'# Coverage-increasing finds: {os.path.basename(exp)}\n\n'
-                '각 trial의 seed가 아닌 corpus 입력(find) 전부를 발견 순서대로 '
-                '나열한다. seed 여부는 seed corpus와의 내용 해시 대조로 '
-                'arm 무관하게 판별한다. 각 find에는 llvm-cov 기준으로 그 입력이 '
-                '처음 연 branch outcome들과 Origin 기록(parent, stage, reusing '
-                'write 상세; upstream 빌드 arm은 기록 없음)이 붙는다. 새 '
-                'branch를 연 find는 제목에 ★와 개수가 표시된다 — fuzzer의 edge '
-                '지표(hitcount 버킷 포함)나 storfuzz의 data feedback으로만 '
-                '채택된 find는 branch 0으로 남는 것이 정상이다.\n')
-        bench_now = None
-        for fuzzer, bench, trial, text in results:
-            if bench != bench_now:
-                f.write(f'\n---\n\n# {bench}\n')
-                bench_now = bench
-            f.write(text)
-    with open(args.out_md, 'w') as out:
-        out.write(insert_summaries(f.getvalue()))
-    print(f'wrote {args.out_md}', flush=True)
+            rows = by_bench.setdefault(r[1], [])
+            rows.append(r)
+            if len(rows) == expected[r[1]]:
+                write_bench(r[1], rows)
+    print(f'done: {args.out_dir}', flush=True)
 
 
 if __name__ == '__main__':

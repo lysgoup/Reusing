@@ -6,7 +6,8 @@
 # llvm-cov/llvm-profdata), the workdir mounted rw, pinned to CPUSET.
 # SCAN_DIR (a taint_scan root with <benchmark>/trial-*) adds, to each reusing
 # find, the written value's source seed/offsets and the comparison's source
-# location. Output: WORKDIR/finds_report.md.
+# location. Output: WORKDIR/finds_report/<benchmark>.md, each written the
+# moment its benchmark's last trial finishes.
 #
 #   run_finds_report.sh /home/yunseo/experiments/scheduling-test 50-81 32 \
 #     /home/yunseo/experiments/fuzzbench_scan-5c3e6da-vanilla/taint_scan
@@ -31,5 +32,5 @@ fi
 docker run --rm --name finds_report_$(basename $WORKDIR) --cpuset-cpus=$CPUSET \
   -v "$WORKDIR":"$WORKDIR" "${MOUNTS[@]}" -v "$TOOLS":/tools:ro --entrypoint python3 \
   gcr.io/fuzzbench/dispatcher-image \
-  /tools/finds_report.py "$WORKDIR" "$WORKDIR/finds_report.md" \
+  /tools/finds_report.py "$WORKDIR" "$WORKDIR/finds_report" \
   /tmp/finds-report-scratch "$WORKERS" "${SCAN_OPTS[@]}" "$@"
