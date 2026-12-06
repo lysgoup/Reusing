@@ -47,6 +47,7 @@ import tempfile
 RUN_ARGS = ['-rss_limit_mb=2560', '-timeout=25']
 SEED_SIZE_LIMIT = 1024 * 1024  # runner._clean_seed_corpus drops bigger seeds
 BATCH = 400  # seeds per coverage-binary invocation for the baseline
+FIND_BATCH = 256  # finds per batch of the batch+bisect replay
 
 # benchmark -> fuzz target binary name inside coverage-build-<bench>.tar.gz
 TARGETS = {
@@ -352,7 +353,59 @@ def trial_job_inner(job):
         t0 = min(e['mtime'] for e in entries.values())
         cum = os.path.join(tmp, 'cum.profdata')
         shutil.copy(baseline_pd, cum)
-        prev = covered_branches(cum, binary)
+
+        # Replay with batch + bisect (coverage_gain2.py's method): a batch of
+        # finds runs in one invocation and takes ONE llvm-cov export; a batch
+        # whose merge opens nothing proves every find in it opens nothing
+        # (coverage is a monotone union), a batch that opens something is
+        # halved -- the earlier half replayed first, so "first to cover"
+        # stays exact -- until the opening finds are isolated. A batch whose
+        # gain its halves do not reproduce (in-process state carried between
+        # inputs in one invocation produced it) is absorbed whole and its
+        # branches reported as unattributable to a single find.
+        state = {'prev': covered_branches(cum, binary), 'n': 0}
+        results = {}       # name -> [(key, loc)] | 'RUN_FAILED'
+        unattributed = []  # [(key, loc)]
+
+        def replay(names):
+            state['n'] += 1
+            praw = os.path.join(tmp, f'b{state["n"]}.profraw')
+            paths = [os.path.join(queue_dir, n) for n in names]
+            if not run_inputs(binary, paths, praw, tmp):
+                if len(names) == 1:
+                    results[names[0]] = 'RUN_FAILED'
+                    return
+                mid = len(names) // 2
+                replay(names[:mid])
+                replay(names[mid:])
+                return
+            test = os.path.join(tmp, 'test.profdata')
+            merge(test, cum, praw)
+            cur = covered_branches(test, binary)
+            new = {k: cur[k] for k in cur if k not in state['prev']}
+            if not new:
+                os.replace(test, cum)
+                for n in names:
+                    results[n] = []
+                return
+            if len(names) == 1:
+                os.replace(test, cum)
+                state['prev'] = cur
+                results[names[0]] = sorted(new.items())
+                return
+            mid = len(names) // 2
+            replay(names[:mid])
+            replay(names[mid:])
+            missing = {k: v for k, v in new.items()
+                       if k not in state['prev']}
+            if missing:
+                merge(test, cum, praw)
+                os.replace(test, cum)
+                state['prev'] = covered_branches(cum, binary)
+                unattributed.extend(sorted(missing.items()))
+
+        for i in range(0, len(finds), FIND_BATCH):
+            replay(finds[i:i + FIND_BATCH])
 
         body = []
         opened = 0
@@ -380,26 +433,17 @@ def trial_job_inner(job):
                         lines.extend(
                             describe_provenance(origin['reusing'], prov))
 
-            praw = os.path.join(tmp, 'run.profraw')
-            if os.path.exists(praw):
-                os.unlink(praw)
-            if not run_inputs(binary, [os.path.join(queue_dir, name)], praw,
-                              tmp):
-                mark = ''
+            res = results.get(name, [])
+            mark = ''
+            if res == 'RUN_FAILED':
                 lines.append('- new branches: (실행 실패/크래시, 프로파일 없음)\n')
             else:
-                merge(cum, cum, praw)
-                cur = covered_branches(cum, binary)
-                new = sorted(k for k in cur if k not in prev)
-                prev = cur
-                if new:
+                if res:
                     opened += 1
-                    mark = f' ★ [+{len(new)} branches]'
-                else:
-                    mark = ''
-                lines.append(f'- new llvm-cov branches: {len(new)}\n')
-                for k in new:
-                    f, line, col = cur[k]
+                    mark = f' ★ [+{len(res)} branches]'
+                lines.append(f'- new llvm-cov branches: {len(res)}\n')
+                for k, loc in res:
+                    f, line, col = loc
                     lines.append(f'  - `{f.removeprefix("/src/")}:{line}:'
                                  f'{col}:{k[2]}` @ `{k[0]}`\n')
 
@@ -410,6 +454,14 @@ def trial_job_inner(job):
 
         md.append(f'- corpus: seed {len(seeds)}개 + find {len(finds)}개, '
                   f'그중 llvm-cov 새 branch를 연 find(★) {opened}개\n')
+        if unattributed:
+            md.append(f'- 배치로만 재현된 branch {len(unattributed)}개 '
+                      '(한 호출 안의 프로세스 상태 결합 — 단일 find에 귀속 '
+                      '불가):\n')
+            for k, loc in unattributed:
+                f, line, col = loc
+                md.append(f'  - {f.removeprefix("/src/")}:{line}:{col}:'
+                          f'{k[2]} @ {k[0]}\n')
         md.extend(body)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
