@@ -79,9 +79,6 @@ def parse_args():
                         'written as soon as that benchmark finishes')
     p.add_argument('scratch', nargs='?')
     p.add_argument('workers', type=int, nargs='?')
-    p.add_argument('--resummarize', metavar='MD',
-                   help='rebuild only the per-pair branch-summary sections '
-                        'of an existing report, in place (no replays)')
     p.add_argument('--fuzzers', default='')
     p.add_argument('--benchmarks', default='')
     p.add_argument('--trials', default='')
@@ -325,19 +322,27 @@ def describe_reusing(write):
 
 
 def trial_job(job):
+    """-> (fuzzer, bench, trial, md_text, gains); gains are
+    [(branch_display, find_name), ...] for the per-fuzzer summary."""
     try:
         return trial_job_inner(job)
     except Exception as e:  # pylint: disable=broad-except
         fuzzer, bench, trial = job[0], job[1], job[2]
         return (fuzzer, bench, trial,
-                f'\n### {bench} / {fuzzer} / trial-{trial}\n\nERROR: {e!r}\n')
+                f'\n### trial-{trial}\n\nERROR: {e!r}\n', [])
+
+
+def branch_display(key, loc):
+    f, line, col = loc
+    return f'{f.removeprefix("/src/")}:{line}:{col}:{key[2]} @ {key[0]}'
 
 
 def trial_job_inner(job):
     fuzzer, bench, trial, trial_dir, binary, baseline_pd, seed_hashes, \
         prov, scratch = job
     tmp = tempfile.mkdtemp(prefix=f'{bench}-{fuzzer}-{trial}-', dir=scratch)
-    md = [f'\n## {bench} / {fuzzer} / trial-{trial}\n']
+    md = []
+    gains = []
     try:
         entries, queue_dir = read_trial_corpus(trial_dir, tmp)
         # A seed is a seed by content, whatever the arm renamed it to; the
@@ -407,134 +412,66 @@ def trial_job_inner(job):
         for i in range(0, len(finds), FIND_BATCH):
             replay(finds[i:i + FIND_BATCH])
 
+        # Only the finds that opened an llvm-cov branch are written out; the
+        # rest (hitcount buckets, storfuzz's data feedback) stay as counts on
+        # the trial line.
         body = []
         opened = 0
+        failed = 0
         for i, name in enumerate(finds, 1):
+            res = results.get(name, [])
+            if res == 'RUN_FAILED':
+                failed += 1
+                continue
+            if not res:
+                continue
+            opened += 1
             origin = entries[name]['origin']
             dt = entries[name]['mtime'] - t0
-            lines = []
+            body.append(f'\n#### find {i}/{len(finds)}: `{name}` '
+                        f'(+{dt // 3600:.0f}h{dt % 3600 // 60:02.0f}m) '
+                        f'★ [+{len(res)} branches]\n')
 
             if origin is None:
-                lines.append('- origin: (기록 없음 — upstream 빌드 arm)\n')
+                body.append('- origin: 기록 없음 (upstream 빌드 arm은 '
+                            'parent/stage를 기록하지 않음)\n')
             else:
                 parent = origin.get('parent')
                 parent_kind = ('seed' if parent in seeds else
                                'find' if parent in entries else '?')
-                lines.append(f'- parent: `{parent}` ({parent_kind})\n')
+                body.append(f'- parent: `{parent}` ({parent_kind})\n')
                 label = origin.get('stage', '?')
                 muts = origin.get('mutations') or []
                 if muts:
                     label += ' [' + ', '.join(muts) + ']'
-                lines.append(f'- stage: {label}\n')
+                body.append(f'- stage: {label}\n')
                 if origin.get('reusing'):
-                    lines.append(f'- reusing write: '
-                                 f'{describe_reusing(origin["reusing"])}\n')
+                    body.append(f'- reusing write: '
+                                f'{describe_reusing(origin["reusing"])}\n')
                     if prov:
-                        lines.extend(
+                        body.extend(
                             describe_provenance(origin['reusing'], prov))
 
-            res = results.get(name, [])
-            mark = ''
-            if res == 'RUN_FAILED':
-                lines.append('- new branches: (실행 실패/크래시, 프로파일 없음)\n')
-            else:
-                if res:
-                    opened += 1
-                    mark = f' ★ [+{len(res)} branches]'
-                lines.append(f'- new llvm-cov branches: {len(res)}\n')
-                for k, loc in res:
-                    f, line, col = loc
-                    lines.append(f'  - `{f.removeprefix("/src/")}:{line}:'
-                                 f'{col}:{k[2]}` @ `{k[0]}`\n')
+            body.append(f'- new llvm-cov branches: {len(res)}\n')
+            for k, loc in res:
+                disp = branch_display(k, loc)
+                body.append(f'  - `{disp}`\n')
+                gains.append((disp, name))
 
-            body.append(f'\n### find {i}/{len(finds)}: `{name}` '
-                        f'(+{dt // 3600:.0f}h{dt % 3600 // 60:02.0f}m)'
-                        f'{mark}\n')
-            body.extend(lines)
-
-        md.append(f'- corpus: seed {len(seeds)}개 + find {len(finds)}개, '
-                  f'그중 llvm-cov 새 branch를 연 find(★) {opened}개\n')
+        md.append(f'\n### trial-{trial} — find {len(finds)}개, '
+                  f'그중 새 branch를 연 find(★) {opened}개'
+                  + (f', 실행 실패 {failed}개' if failed else '')
+                  + f' (seed {len(seeds)}개)\n')
         if unattributed:
             md.append(f'- 배치로만 재현된 branch {len(unattributed)}개 '
                       '(한 호출 안의 프로세스 상태 결합 — 단일 find에 귀속 '
                       '불가):\n')
             for k, loc in unattributed:
-                f, line, col = loc
-                md.append(f'  - {f.removeprefix("/src/")}:{line}:{col}:'
-                          f'{k[2]} @ {k[0]}\n')
+                md.append(f'  - {branch_display(k, loc)}\n')
         md.extend(body)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    return (fuzzer, bench, trial, ''.join(md))
-
-
-# --- the per-pair branch summary, built from the report text itself ---------
-# (so it can also be grafted onto an already-written report: --resummarize)
-
-SUMMARY_MARK = '— trial 종합'
-
-
-def parse_trial_sections(md_text):
-    """-> {(bench, fuzzer): {branch: {trial: find_name}}}, benches in file
-    order. A branch is the '  - `loc` @ `func`' line under a find."""
-    agg = {}
-    bench = fuzzer = trial = find = None
-    for line in md_text.splitlines():
-        if line.startswith('## ') and ' / trial-' in line:
-            head = line[3:].split(' / ')
-            bench, fuzzer, trial = head[0], head[1], head[2].strip()
-            find = None
-        elif line.startswith('## ') or line.startswith('# '):
-            find = None if SUMMARY_MARK in line else find
-            if SUMMARY_MARK not in line:
-                trial = None
-        elif line.startswith('### find ') and trial:
-            find = line.split('`')[1] if '`' in line else '?'
-        elif line.startswith('  - `') and ' @ `' in line and trial and find:
-            loc = line.split('`')[1]
-            func = line.split(' @ `')[1].rstrip('`')
-            branch = f'{loc} @ {func}'
-            agg.setdefault((bench, fuzzer), {}) \
-               .setdefault(branch, {}).setdefault(trial, find)
-    return agg
-
-
-def summary_section(bench, fuzzer, branches):
-    out = [f'\n## {bench} / {fuzzer} {SUMMARY_MARK}: 모든 trial이 새로 연 '
-           f'branch {len(branches)}개\n\n'
-           '각 branch 아래에, trial별로 그 branch를 처음 연 입력.\n']
-    for branch in sorted(branches):
-        out.append(f'- `{branch}`\n')
-        for trial in sorted(branches[branch],
-                            key=lambda t: int(t.split('-')[1])):
-            out.append(f'  - {trial}: `{branches[branch][trial]}`\n')
-    return ''.join(out)
-
-
-def insert_summaries(md_text):
-    """Returns md_text with one summary section per (bench, fuzzer) inserted
-    right under each benchmark heading; existing summary sections dropped."""
-    agg = parse_trial_sections(md_text)
-    out = []
-    skipping = False
-    cur_bench = None
-    for line in md_text.splitlines(keepends=True):
-        if line.startswith('## ') and SUMMARY_MARK in line:
-            skipping = True
-            continue
-        if skipping and (line.startswith('## ') or line.startswith('# ')
-                         or line.startswith('---')):
-            skipping = False
-        if skipping:
-            continue
-        out.append(line)
-        if line.startswith('# ') and not line.startswith('# Coverage'):
-            cur_bench = line[2:].strip()
-            for (bench, fuzzer) in sorted(agg):
-                if bench == cur_bench:
-                    out.append(summary_section(bench, fuzzer,
-                                               agg[(bench, fuzzer)]))
-    return ''.join(out)
+    return (fuzzer, bench, trial, ''.join(md), gains)
 
 
 # --- main -------------------------------------------------------------------
@@ -542,12 +479,6 @@ def insert_summaries(md_text):
 
 def main():
     args = parse_args()
-    if args.resummarize:
-        text = open(args.resummarize).read()
-        with open(args.resummarize, 'w') as f:
-            f.write(insert_summaries(text))
-        print(f'resummarized {args.resummarize}', flush=True)
-        return
     exp = args.workdir.rstrip('/')
     want_f = set(filter(None, args.fuzzers.split(',')))
     want_b = set(filter(None, args.benchmarks.split(',')))
@@ -612,24 +543,41 @@ def main():
           flush=True)
 
     def write_bench(bench, rows):
-        """One <benchmark>.md, its summaries included, as soon as the
-        benchmark's last trial lands."""
+        """One <benchmark>.md, grouped by fuzzer: each arm's branch summary
+        first, its trials after; written as the benchmark's last trial
+        lands."""
         rows.sort(key=lambda r: (r[0], int(r[2])))
-        text = (f'Coverage-increasing finds: {os.path.basename(exp)}. '
-                '각 trial의 seed가 아닌 corpus 입력(find) 전부를 발견 '
-                '순서대로 나열한다. seed 여부는 seed corpus와의 내용 해시 '
-                '대조로 arm 무관하게 판별한다. 각 find에는 llvm-cov 기준으로 '
-                '그 입력이 처음 연 branch outcome들과 Origin 기록(parent, '
-                'stage, reusing write 상세; upstream 빌드 arm은 기록 없음)이 '
-                '붙는다. 새 branch를 연 find는 제목에 ★와 개수가 표시된다 — '
-                'fuzzer의 edge 지표(hitcount 버킷 포함)나 storfuzz의 data '
-                'feedback으로만 채택된 find는 branch 0으로 남는 것이 '
-                '정상이다.\n'
-                f'\n# {bench}\n')
-        text += ''.join(r[3] for r in rows)
+        out = [(f'Coverage-increasing finds: {os.path.basename(exp)}. '
+                'fuzzer별로, 모든 trial을 합친 새 branch 종합(각 branch를 '
+                'trial별로 처음 연 입력 포함)과 trial별 상세를 적는다. '
+                'find는 seed corpus와의 내용 해시 대조로 가려낸 비-seed '
+                'corpus 입력이고, 그중 llvm-cov 기준 새 branch를 연 '
+                'find(★)만 상세를 적는다 — hitcount 버킷이나 storfuzz data '
+                'feedback으로만 채택된 find는 trial 줄의 개수로만 남는다. '
+                'origin "기록 없음"은 upstream 빌드 arm(storfuzz, '
+                'libafl_vanilla, libafl_cmplog)이 parent/stage를 corpus에 '
+                '기록하지 않아서다.\n'
+                f'\n# {bench}\n')]
+        for fuzzer in sorted({r[0] for r in rows}):
+            frows = [r for r in rows if r[0] == fuzzer]
+            out.append(f'\n---\n\n## {fuzzer}\n')
+            # the arm's branch summary across its trials
+            agg = {}
+            for _, _, trial, _, gains in frows:
+                for disp, find in gains:
+                    agg.setdefault(disp, {}).setdefault(trial, find)
+            out.append(f'\n**새로 연 branch 종합: {len(agg)}개** '
+                       f'(trial {len(frows)}개 합산; branch마다 trial별로 '
+                       '처음 연 입력)\n')
+            for disp in sorted(agg):
+                out.append(f'- `{disp}`\n')
+                for trial in sorted(agg[disp], key=int):
+                    out.append(f'  - trial-{trial}: `{agg[disp][trial]}`\n')
+            for _, _, _, text, _ in frows:
+                out.append(text)
         path = os.path.join(args.out_dir, f'{bench}.md')
         with open(path + '.tmp', 'w') as f:
-            f.write(insert_summaries(text))
+            f.write(''.join(out))
         os.rename(path + '.tmp', path)
         print(f'[written] {path}', flush=True)
 
