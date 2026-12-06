@@ -35,6 +35,9 @@ usage: finds_report.py WORKDIR OUT_MD SCRATCH N_WORKERS \
            [--fuzzers a,b] [--benchmarks x,y] [--trials 1,2]
 """
 import argparse
+import faulthandler
+
+faulthandler.enable()
 import hashlib
 import json
 import multiprocessing
@@ -352,8 +355,9 @@ def trial_job_inner(job):
         finds = sorted((n for n in entries if n not in seeds),
                        key=lambda n: entries[n]['mtime'])
         if not finds:
-            md.append('- corpus: seed {}개 + find 0개\n'.format(len(seeds)))
-            return (fuzzer, bench, trial, ''.join(md))
+            md.append(f'\n### trial-{trial} — find 0개 '
+                      f'(seed {len(seeds)}개)\n')
+            return (fuzzer, bench, trial, ''.join(md), gains)
 
         t0 = min(e['mtime'] for e in entries.values())
         cum = os.path.join(tmp, 'cum.profdata')
@@ -588,7 +592,15 @@ def main():
             rows = by_bench.setdefault(r[1], [])
             rows.append(r)
             if len(rows) == expected[r[1]]:
-                write_bench(r[1], rows)
+                # a failed report must not take the pool down with it: an
+                # exception here used to terminate the workers and hang the
+                # task-feeder thread on their dead pipes
+                try:
+                    write_bench(r[1], rows)
+                except Exception:  # pylint: disable=broad-except
+                    import traceback
+                    print(f'[write failed] {r[1]}:', flush=True)
+                    traceback.print_exc()
     print(f'done: {args.out_dir}', flush=True)
 
 
