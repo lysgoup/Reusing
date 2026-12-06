@@ -247,29 +247,58 @@ def merge(out, *profs):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def build_baseline(bench, binary, seeds_dir, cache_dir):
-    """Full-seed-corpus profile for one benchmark, cached: the trials of a
-    benchmark all start from the same seeds."""
-    pd = os.path.join(cache_dir, f'baseline-{bench}.profdata')
-    if os.path.exists(pd):
-        return pd
-    tmp = tempfile.mkdtemp(prefix=f'base-{bench}-', dir=cache_dir)
-    try:
+def baseline_batch_job(job):
+    """One seed batch of one benchmark's baseline: the batches of every
+    benchmark go through one pool together, since coverage is a union and
+    the profraws can merge in any order."""
+    bench, binary, files, praw = job
+    ok = run_inputs(binary, files, praw, os.path.dirname(praw))
+    return (bench, praw if ok else None)
+
+
+def baseline_merge_job(job):
+    """Merge one benchmark's batch profraws into its baseline profile."""
+    bench, parts, pd = job
+    merge(pd + '.tmp', *parts)
+    os.rename(pd + '.tmp', pd)
+    return bench
+
+
+def build_baselines(benches, binaries, exp, cache, workers):
+    """Baselines for every benchmark in |benches| that has none cached,
+    batch-parallel across all of them at once."""
+    batch_jobs = []
+    for bench in benches:
+        pd = os.path.join(cache, f'baseline-{bench}.profdata')
+        if os.path.exists(pd):
+            continue
+        tmpd = os.path.join(cache, f'tmp-{bench}')
+        os.makedirs(tmpd, exist_ok=True)
+        seeds_dir = os.path.join(exp, 'custom_seed_corpora', bench)
         seeds = sorted(
             os.path.join(seeds_dir, n) for n in os.listdir(seeds_dir)
             if os.path.getsize(os.path.join(seeds_dir, n)) <= SEED_SIZE_LIMIT)
-        parts = []
         for i in range(0, len(seeds), BATCH):
-            praw = os.path.join(tmp, f'b{i}.profraw')
-            if run_inputs(binary, seeds[i:i + BATCH], praw, tmp):
-                parts.append(praw)
-        if not parts:
-            raise RuntimeError(f'{bench}: no seed batch produced a profile')
-        merge(pd + '.tmp', *parts)
-        os.rename(pd + '.tmp', pd)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-    return pd
+            batch_jobs.append((bench, binaries[bench], seeds[i:i + BATCH],
+                               os.path.join(tmpd, f'b{i}.profraw')))
+    if not batch_jobs:
+        return
+    print(f'[baseline] {len(batch_jobs)} batch(es) over '
+          f'{len({j[0] for j in batch_jobs})} benchmark(s)', flush=True)
+    parts = {}
+    with multiprocessing.Pool(workers) as pool:
+        for bench, praw in pool.imap_unordered(baseline_batch_job,
+                                               batch_jobs):
+            if praw:
+                parts.setdefault(bench, []).append(praw)
+    merge_jobs = [(b, ps, os.path.join(cache, f'baseline-{b}.profdata'))
+                  for b, ps in parts.items()]
+    with multiprocessing.Pool(min(workers, max(1, len(merge_jobs)))) as pool:
+        for bench in pool.imap_unordered(baseline_merge_job, merge_jobs):
+            print(f'[baseline] {bench} done', flush=True)
+    for bench in parts:
+        shutil.rmtree(os.path.join(cache, f'tmp-{bench}'),
+                      ignore_errors=True)
 
 
 # --- per-trial work ---------------------------------------------------------
@@ -498,8 +527,6 @@ def main():
                 tar.extractall(bdir)
             binaries[bench] = os.path.join(bdir, TARGETS[bench])
             seeds_dir = os.path.join(exp, 'custom_seed_corpora', bench)
-            print(f'[baseline] {bench} ...', flush=True)
-            build_baseline(bench, binaries[bench], seeds_dir, cache)
             seed_hash_sets[bench] = seed_corpus_hashes(seeds_dir)
             provenance[bench] = (load_scan_provenance(args.scan_dir, bench)
                                  if args.scan_dir else None)
@@ -515,6 +542,15 @@ def main():
                          os.path.join(cache, f'baseline-{bench}.profdata'),
                          seed_hash_sets[bench], provenance[bench],
                          args.scratch))
+
+    # every missing baseline, batch-parallel across all benchmarks at once;
+    # verify afterwards so a benchmark whose seeds all failed to profile
+    # fails loudly instead of erroring in every trial
+    build_baselines(sorted(binaries), binaries, exp, cache, args.workers)
+    for bench in sorted(binaries):
+        pd = os.path.join(cache, f'baseline-{bench}.profdata')
+        if not os.path.exists(pd):
+            raise RuntimeError(f'{bench}: baseline missing after the build')
 
     os.makedirs(args.out_dir, exist_ok=True)
     expected = {}
