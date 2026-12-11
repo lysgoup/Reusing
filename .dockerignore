@@ -27,6 +27,7 @@ Reusing-unibench_build/
 !Reusing-unibench_build/aflplusplus-reusing_fuzzer_only/
 !Reusing-unibench_build/reusing-scanner-target/
 !Reusing-unibench_build/forkserver_libafl/
+!Reusing-unibench_build/forkserver_libafl_vanilla/
 !Reusing-unibench_build/forkserver_libafl_reusing-target/
 !Reusing-unibench_build/forkserver_libafl_reusing_fuzzer_only/
 !Reusing-unibench_build/forkserver_storfuzz/
