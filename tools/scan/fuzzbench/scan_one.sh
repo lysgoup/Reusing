@@ -8,7 +8,7 @@
 # as runner._clean_seed_corpus would leave them.
 B=$1 FT=$2 CPU=$3
 FS=/home/yunseo/experiments EXP=fuzzbench_scan-5c3e6da-vanilla
-CORPUS=/home/yunseo/seed/storfuzz_fuzzbench/saturated_with_libafl_vanilla/$B
+CORPUS=/home/yunseo/seed/fuzzbench/libafl_vanilla_saturation/merged_corpus/$B
 SEEDS=$FS/$EXP/seeds/$B OUT=$FS/$EXP/taint_scan/$B/trial-1 LOG=$FS/$EXP/logs/$B.log
 mkdir -p $OUT $FS/$EXP/logs
 python3 -I /home/yunseo/Reusing/tools/scan/fuzzbench/prep_seeds.py $CORPUS $SEEDS > $LOG 2>&1

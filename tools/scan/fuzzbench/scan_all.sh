@@ -25,7 +25,7 @@ E=/home/yunseo/experiments/fuzzbench_scan-5c3e6da-vanilla
 mkdir -p $E/logs
 
 cpu=$FIRST_CPU
-for b in $(ls /home/yunseo/seed/storfuzz_fuzzbench/saturated_with_libafl_vanilla | grep -v '^scan-'); do
+for b in $(ls /home/yunseo/seed/fuzzbench/libafl_vanilla_saturation/merged_corpus | grep -v '^scan-'); do
   if ! docker image inspect gcr.io/fuzzbench/runners/reusing_scanner/$b >/dev/null 2>&1; then
     echo "[$(date '+%F %T')] NO IMAGE for $b -- skipped (build it first)"
     continue

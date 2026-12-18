@@ -71,7 +71,7 @@ job() {
 }
 export -f job
 
-ls /home/yunseo/seed/storfuzz_fuzzbench/saturated_with_libafl_vanilla | grep -v '^scan-' \
+ls /home/yunseo/seed/fuzzbench/libafl_vanilla_saturation/merged_corpus | grep -v '^scan-' \
   | xargs -P "$PAR" -n 1 bash -c 'job "$0"'
 
 echo "[$(date '+%F %T')] ALL BUILDS DONE (images only; no scans started)"
